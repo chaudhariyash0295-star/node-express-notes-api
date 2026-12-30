@@ -1,48 +1,50 @@
+const dns = require("node:dns");
+dns.setServers(["8.8.8.8", "8.8.4.4"]);
+require("dotenv").config();
+
 const express = require("express");
+const mongoose = require("mongoose");
+const connectDB = require("./config/db");
+const Note = require("./models/Note");
 
 const app = express();
-const PORT = 5000;
+const PORT = process.env.PORT || 5000;
 
-// JSON middleware
+// Middleware
 app.use(express.json());
 
-// Notes array
-let notes = [
-  {
-    id: 1,
-    title: "First Note",
-    content: "This is my first note."
-  },
-  {
-    id: 2,
-    title: "Learning Node.js",
-    content: "I am learning Express REST API."
-  }
-];
+// Async error handler
+const asyncHandler = (fn) => {
+  return (req, res, next) => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
+};
 
 // Home route
 app.get("/", (req, res) => {
   res.status(200).json({
-    message: "Notes API is running successfully!"
+    message: "Notes API connected with MongoDB!"
   });
 });
 
 // GET all notes
-app.get("/api/notes", (req, res) => {
+app.get("/api/notes", asyncHandler(async (req, res) => {
+  const notes = await Note.find().sort({ createdAt: -1 });
+
   res.status(200).json(notes);
-});
+}));
 
 // GET note by ID
-app.get("/api/notes/:id", (req, res) => {
-  const id = Number(req.params.id);
+app.get("/api/notes/:id", asyncHandler(async (req, res) => {
+  const { id } = req.params;
 
-  if (!Number.isInteger(id) || id <= 0) {
+  if (!mongoose.isObjectIdOrHexString(id)) {
     return res.status(400).json({
       message: "Invalid note ID"
     });
   }
 
-  const note = notes.find((n) => n.id === id);
+  const note = await Note.findById(id);
 
   if (!note) {
     return res.status(404).json({
@@ -51,10 +53,11 @@ app.get("/api/notes/:id", (req, res) => {
   }
 
   res.status(200).json(note);
-});
-// POST - Create a new note
-app.post("/api/notes", (req, res) => {
-  const { title, content } = req.body;
+}));
+
+// POST create a new note
+app.post("/api/notes", asyncHandler(async (req, res) => {
+  const { title, content, tags } = req.body;
 
   if (
     typeof title !== "string" ||
@@ -67,28 +70,24 @@ app.post("/api/notes", (req, res) => {
     });
   }
 
-  const newNote = {
-    id: notes.length > 0
-      ? Math.max(...notes.map((note) => note.id)) + 1
-      : 1,
-    title: title.trim(),
-    content: content.trim()
-  };
-
-  notes.push(newNote);
+  const note = await Note.create({
+    title,
+    content,
+    tags: tags === undefined ? [] : tags
+  });
 
   res.status(201).json({
     message: "Note created successfully!",
-    note: newNote
+    note
   });
-});
+}));
 
-// PUT - Update an existing note
-app.put("/api/notes/:id", (req, res) => {
-  const id = Number(req.params.id);
-  const { title, content } = req.body;
+// PUT update a note
+app.put("/api/notes/:id", asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  const { title, content, tags } = req.body;
 
-  if (!Number.isInteger(id) || id <= 0) {
+  if (!mongoose.isObjectIdOrHexString(id)) {
     return res.status(400).json({
       message: "Invalid note ID"
     });
@@ -105,67 +104,103 @@ app.put("/api/notes/:id", (req, res) => {
     });
   }
 
-  const noteIndex = notes.findIndex((note) => note.id === id);
+  const updateData = { title, content };
 
-  if (noteIndex === -1) {
+  if (tags !== undefined) {
+    updateData.tags = tags;
+  }
+
+  const note = await Note.findByIdAndUpdate(
+    id,
+    updateData,
+    {
+      new: true,
+      runValidators: true
+    }
+  );
+
+  if (!note) {
     return res.status(404).json({
       message: "Note not found"
     });
   }
 
-  notes[noteIndex] = {
-    id,
-    title: title.trim(),
-    content: content.trim()
-  };
-
   res.status(200).json({
     message: "Note updated successfully!",
-    note: notes[noteIndex]
+    note
   });
-});
+}));
 
-// DELETE - Delete a note
-app.delete("/api/notes/:id", (req, res) => {
-  const id = Number(req.params.id);
+// DELETE a note
+app.delete("/api/notes/:id", asyncHandler(async (req, res) => {
+  const { id } = req.params;
 
-  if (!Number.isInteger(id) || id <= 0) {
+  if (!mongoose.isObjectIdOrHexString(id)) {
     return res.status(400).json({
       message: "Invalid note ID"
     });
   }
 
-  const noteIndex = notes.findIndex((note) => note.id === id);
+  const note = await Note.findByIdAndDelete(id);
 
-  if (noteIndex === -1) {
+  if (!note) {
     return res.status(404).json({
       message: "Note not found"
     });
   }
 
-  const deletedNote = notes.splice(noteIndex, 1)[0];
-
   res.status(200).json({
     message: "Note deleted successfully!",
-    note: deletedNote
+    note
+  });
+}));
+
+// Handle unknown routes
+app.use((req, res) => {
+  res.status(404).json({
+    message: "Route not found"
   });
 });
 
-// Basic error-handling middleware
+// Error handling middleware
 app.use((err, req, res, next) => {
-  console.error(err.stack);
+  console.error(err.message);
 
-  const statusCode = err.status || 500;
+  if (err instanceof SyntaxError && err.status === 400 && "body" in err) {
+    return res.status(400).json({
+      message: "Invalid JSON data"
+    });
+  }
 
-  res.status(statusCode).json({
-    message:
-      statusCode === 400
-        ? "Invalid JSON data"
-        : "Internal Server Error"
+  if (
+    err.name === "ValidationError" ||
+    err.name === "CastError"
+  ) {
+    return res.status(400).json({
+      message: "Validation failed",
+      errors: err.name === "ValidationError"
+        ? Object.values(err.errors).map((e) => e.message)
+        : undefined
+    });
+  }
+
+  res.status(500).json({
+    message: "Internal Server Error"
   });
 });
 
-// Start server
-app.listen(PORT, () => {
-  console.log(`Server running at http://localhost:${PORT}`);
-});
+// Connect database before starting server
+const startServer = async () => {
+  try {
+    await connectDB();
+
+    app.listen(PORT, () => {
+      console.log(`Server running at http://localhost:${PORT}`);
+    });
+  } catch (error) {
+    console.error("Unable to start server:", error.message);
+    process.exit(1);
+  }
+};
+
+startServer();
